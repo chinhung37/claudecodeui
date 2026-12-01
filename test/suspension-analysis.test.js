@@ -377,3 +377,68 @@ test('即時模式：偵測到共振後自動換上濾波，並清掉之前混�
   // 路感統計是從換上濾波後才開始累積的
   assert.ok(m.ride.FL.seconds < 60 - switchedAt + 1, `ride 秒數 ${m.ride.FL.seconds}`);
 });
+
+test('支架很穩（晃動比 < 1）時，就算頻譜有尖峰也不當成共振', () => {
+  // 晃動很小、車身擺動正常：平放黏在中控台的情況
+  let seed = 5;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296 - 0.5; };
+  const fs = 60, out = [];
+  for (let i = 0; i < 60 * fs; i++) {
+    const t = i / fs;
+    const z = 0.5 * Math.sin(2 * Math.PI * 1.2 * t) + rnd() * 1.2 + 0.3 * Math.sin(2 * Math.PI * 12.5 * t);
+    const f = toDevice(R_TRUE, [rnd() * 0.3, rnd() * 0.3, G + z]);
+    const body = 3 * Math.sin(2 * Math.PI * 1.4 * t);
+    const w = [body + 0.4 * Math.sin(2 * Math.PI * 12.5 * t), body * 0.5 + rnd() * 0.3, rnd() * 0.3];
+    out.push(t * 1000, f[0], f[1], f[2], w[0], w[1], w[2]);
+  }
+  const r = A.analyzeRecording(Float64Array.from(out), calibFor(R_TRUE), { ...SETTINGS, gyroAxes: 'spec' }, fs);
+  assert.ok(r.metrics.mount.ratio < A.MOUNT_MIN_RATIO, `晃動比 ${r.metrics.mount.ratio}`);
+  assert.equal(r.metrics.mount.detected, false);
+  assert.equal(r.notchHz, null);
+});
+
+test('高速彎道（路面超高、車身往彎內傾）不算進側傾，低速彎道照算', () => {
+  const fs = 60, out = [], gps = [];
+  let roll = 0, pr = 0;
+  for (let i = 0; i < 40 * fs; i++) {
+    const t = i / fs;
+    // 5–11 s：25 km/h 左彎，車身往外（右）傾 4 deg/g；20–26 s：80 km/h 左彎，路面超高讓車身往內傾 2°
+    const slow = t >= 5 && t < 11, fast = t >= 20 && t < 26;
+    const ay = slow || fast ? 0.3 : 0;
+    const kmh = t < 15 ? 25 : 80;
+    if (i % fs === 0) gps.push(t * 1000, kmh / 3.6);
+    const target = slow ? 4 * ay : fast ? -2 : 0;
+    roll += (target / DEG - roll) / fs / 0.3;
+    const p = i ? (roll - pr) * fs : 0;
+    pr = roll;
+    const r = ay * G / (kmh / 3.6);
+    const f = toDevice(R_TRUE, [0, ay * G + G * Math.sin(roll), G]);
+    const w = toDevice(R_TRUE, [p, 0, r]).map((x) => x * DEG);
+    out.push(t * 1000, f[0], f[1], f[2], w[2], w[0], w[1]);
+  }
+  const { metrics } = A.analyzeRecording(Float64Array.from(out), calibFor(R_TRUE), { ...SETTINGS, gyroAxes: 'spec' }, fs, Float32Array.from(gps));
+  assert.ok(Math.abs(metrics.rollL - 4) < 0.6, `rollL=${metrics.rollL}（只應包含低速那一彎）`);
+  assert.ok(metrics.seconds.rollL < 7, `秒數 ${metrics.seconds.rollL}`);
+});
+
+test('回放預掃描：替代軸序的手機，第一個彎道的資料不會因為判斷軸序而被清掉', () => {
+  const d = simulateTurnsAndStop('alt', 1);
+  const { metrics, gyroAxesHint } = A.analyzeRecording(d.samples, calibFor(R_TRUE), { ...SETTINGS, gyroAxes: 'auto' }, d.fs, d.gps);
+  assert.equal(gyroAxesHint, 'alt');
+  assert.equal(metrics.anomalies, 0);
+  // 第一個彎（5–11 s 左彎）也算進去了
+  assert.ok(Math.abs(metrics.rollL - 4) < 0.6 && metrics.seconds.rollL > 4, `rollL=${metrics.rollL} 秒 ${metrics.seconds.rollL}`);
+});
+
+test('即時模式記住上次判斷的軸序：一開始就用對，不會出現假傾角', () => {
+  const d = simulateTurnsAndStop('alt', 1);
+  const p = new A.Processor(calibFor(R_TRUE), { ...SETTINGS, gyroAxes: 'auto', gyroAxesHint: 'alt' }, d.fs);
+  const tr = new A.SpeedTrack(d.gps);
+  for (let o = 0; o < d.samples.length; o += A.STRIDE) {
+    p.step(d.samples[o], d.samples[o + 1], d.samples[o + 2], d.samples[o + 3], d.samples[o + 4], d.samples[o + 5], d.samples[o + 6], tr.at(d.samples[o]));
+  }
+  const m = p.metrics();
+  assert.equal(m.axes.mapping, 'alt');
+  assert.equal(m.anomalies, 0);
+  assert.ok(m.seconds.rollL > 4, '第一個彎沒有被清掉');
+});
