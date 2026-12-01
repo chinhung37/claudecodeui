@@ -171,6 +171,8 @@
   const MAX_BODY_DEG = 8;
   // GPS 時速低於這個值且持續 0.5 秒，視為停車：車身傾角直接歸零
   const STILL_KMH = 2;
+  // 側傾 deg/g 只用這個時速以下的彎道（有 GPS 時）
+  const ROLL_MAX_KMH = 50;
 
   // 皮爾森相關係數的累加器
   class Corr {
@@ -230,6 +232,9 @@
   const MOUNT_BAND = [4, 15];
   const MOUNT_MIN_SEGS = 6; // 至少 6 段（約 13 秒行駛）才下判斷
   const MOUNT_MIN_PROM = 4; // 尖峰能量 ≥ 4 倍中位數才算明顯共振
+  // 支架晃動（陀螺儀 4–15 Hz）至少要跟車身擺動（0.5–3 Hz）一樣大才算支架問題。
+  // 實車：手機平放時晃動比 0.43，頻譜在 4.1 Hz（頻段最底端）出現的「尖峰」其實是車身擺動的尾巴。
+  const MOUNT_MIN_RATIO = 1;
   const NOTCH_WIDTH = 3; // 避開共振時排除的頻寬（Hz），約 ±1.5 Hz
 
   class MountMeter {
@@ -307,6 +312,8 @@
       if (this.segs > 0 && idx.length >= 3) {
         let best = idx[0];
         for (const i of idx) if (this.psdG[i] > this.psdG[best]) best = i;
+        // 尖峰必須在頻段中間、兩側都比較低；卡在邊緣代表只是頻段外的能量漏進來
+        const interior = best !== idx[0] && best !== idx[idx.length - 1];
         const sorted = idx.map((i) => this.psdG[i]).sort((a, b) => a - b);
         const median = sorted[Math.floor(sorted.length / 2)];
         // 拋物線內插讓尖峰頻率比格點更準
@@ -316,7 +323,7 @@
           const den = a - 2 * b + c;
           if (den !== 0) hz += Math.max(-0.5, Math.min(0.5, 0.5 * (a - c) / den)) * this.df;
         }
-        peak = { hz, prominence: median > 0 ? this.psdG[best] / median : null };
+        peak = { hz, prominence: median > 0 ? this.psdG[best] / median : null, interior };
       }
       const wobble = this.n ? Math.sqrt(this.hi2 / this.n) : null;
       const body = this.n ? Math.sqrt(this.lo2 / this.n) : null;
@@ -325,7 +332,8 @@
         seconds: this.n / this.fs,
         peakHz: peak ? peak.hz : null,
         prominence: peak ? peak.prominence : null,
-        detected: !!peak && this.segs >= MOUNT_MIN_SEGS && peak.prominence >= MOUNT_MIN_PROM,
+        detected: !!peak && peak.interior && this.segs >= MOUNT_MIN_SEGS && peak.prominence >= MOUNT_MIN_PROM
+          && wobble != null && body > 0 && wobble / body >= MOUNT_MIN_RATIO,
         wobble, // 陀螺儀 4–15 Hz RMS（deg/s）＝支架晃動
         body, // 陀螺儀 0.5–3 Hz RMS（deg/s）＝車身擺動
         ratio: wobble != null && body > 0 ? wobble / body : null,
@@ -360,7 +368,9 @@
       // 陀螺儀軸對應：auto 先用標準對應，過彎資料夠了再自動判斷
       const axes = settings.gyroAxes || 'auto';
       this.axesAuto = axes === 'auto';
-      this.axes = { mapping: this.axesAuto ? 'spec' : axes, sign: 1, decided: !this.axesAuto, corr: null };
+      // 自動模式的起始對應：上次判斷出的結果（gyroAxesHint）或標準；過彎後仍會再確認
+      const hint = settings.gyroAxesHint === 'alt' || settings.gyroAxesHint === 'spec' ? settings.gyroAxesHint : 'spec';
+      this.axes = { mapping: this.axesAuto ? hint : axes, sign: 1, decided: !this.axesAuto, corr: null };
       this.vote = this.axesAuto && calib.hasGyro ? new AxesVote(calib.R, fs) : null;
       // 四輪投影只用低頻：實車資料裡陀螺儀 4–15 Hz 主要是手機在支架上晃（比車身擺動大好幾倍），
       // 拿去推算 1 公尺外的輪子會被放大成假的震動。垂直加速度與角速度走同一個低通，相位才對得上。
@@ -372,9 +382,11 @@
       // 高頻（路面傳入）用手機位置的實測值，四輪共用
       this.hiBand = new Band(RIDE_HI[0], RIDE_HI[1], fs);
       // 支架共振：偵測後在路面震動裡排除共振頻段（settings.avoidResonance，預設開）。
-      // settings.notchHz 有值時直接用（回放時先整段掃過一次得到的頻率）。
+      // settings.notchHz：沒給（undefined）= 即時模式，邊走邊偵測；
+      // 數字 = 回放時整段掃出的共振頻率，從頭就用；null = 掃過確定沒有共振，不再偵測。
       this.mount = new MountMeter(fs);
       this.notchAuto = settings.avoidResonance !== false;
+      this.liveNotch = settings.notchHz === undefined;
       this.fixedNotch = settings.notchHz || null;
       this.notch = null;
       this.notchHz = null;
@@ -454,7 +466,7 @@
         const w = toCar(R, gyroDevice(d[0] * sgn, d[1] * sgn, d[2] * sgn, this.axes.mapping));
         p = w[0] * sg.roll; q = w[1] * sg.pitch; r = w[2];
         // 支架共振偵測（行駛中才算；用上一步的行駛判斷）
-        if (this.mount.add(fz, d, this.lastMoving) && this.notchAuto && this.fixedNotch == null) {
+        if (this.mount.add(fz, d, this.lastMoving) && this.notchAuto && this.liveNotch) {
           const m = this.mount.result();
           // 第一次偵測到、或共振頻率移動超過 1 Hz：換濾波器，之前混了共振的路感統計清掉重來
           if (m.detected && (this.notchHz == null || Math.abs(m.peakHz - this.notchHz) > 1)) {
@@ -500,7 +512,10 @@
           if (axg < 0) this.grad.dive.add(-axg, pitchDeg);
           else this.grad.squat.add(axg, -pitchDeg);
         }
-        if (Math.abs(ayg) >= GATE.latMin && Math.abs(axg) < GATE.latCrossMax) {
+        // 側傾只取低速彎道：快速道路的彎道路面有超高（往彎內斜），車子跟著路面往內傾，
+        // 實車在 75–80 km/h 的彎道量到「往彎內傾」，會把側傾 deg/g 算反
+        const flatTurn = kmhNow == null || kmhNow <= ROLL_MAX_KMH;
+        if (flatTurn && Math.abs(ayg) >= GATE.latMin && Math.abs(axg) < GATE.latCrossMax) {
           if (ayg > 0) this.grad.rollL.add(ayg, rollDeg);
           else this.grad.rollR.add(-ayg, -rollDeg);
         }
@@ -657,9 +672,10 @@
 
   // 跑完整段錄製，回傳最終統計與每點的時間序列（給回放圖表）
   // gps：錄製的時速軌跡（GPS_STRIDE 一筆），沒有就給 null
-  // 整段紀錄先掃一次，找出支架共振頻率；沒有明顯共振或關閉避開時回 null
-  function scanNotch(samples, calib, settings, fs, gps) {
-    if (settings.avoidResonance === false || !calib.hasGyro) return null;
+  // 回放時整段資料都看得到，先掃一次：找出支架共振頻率與陀螺儀軸序，
+  // 第二輪從頭就用對的（即時量測只能邊走邊判斷，判斷之前的資料會被清掉）
+  function prescan(samples, calib, settings, fs, gps) {
+    if (!calib.hasGyro) return { notchHz: null, gyroAxesHint: null };
     const proc = new Processor(calib, { ...settings, avoidResonance: false, notchHz: null }, fs);
     const speeds = new SpeedTrack(gps);
     for (let o = 0; o + STRIDE <= samples.length; o += STRIDE) {
@@ -667,12 +683,17 @@
         samples[o + 4], samples[o + 5], samples[o + 6], speeds.at(samples[o]));
     }
     const m = proc.mount.result();
-    return m.detected ? m.peakHz : null;
+    return {
+      notchHz: settings.avoidResonance !== false && m.detected ? m.peakHz : null,
+      gyroAxesHint: proc.axesAuto && proc.axes.decided ? proc.axes.mapping : null,
+    };
   }
 
   function analyzeRecording(samples, calib, settings, fs, gps) {
-    // 回放時整段都看得到：先找出共振頻率，第二輪從頭就避開（不用等偵測完才開始）
-    if (settings.notchHz == null) settings = { ...settings, notchHz: scanNotch(samples, calib, settings, fs, gps) };
+    if (settings.notchHz === undefined) {
+      const pre = prescan(samples, calib, settings, fs, gps);
+      settings = { ...settings, notchHz: pre.notchHz, gyroAxesHint: pre.gyroAxesHint || settings.gyroAxesHint };
+    }
     const proc = new Processor(calib, settings, fs);
     const speeds = new SpeedTrack(gps);
     const n = Math.floor(samples.length / STRIDE);
@@ -689,7 +710,7 @@
       series.pitch[i] = st.pitchDeg; series.roll[i] = st.rollDeg;
       series.speed[i] = st.speedKmh == null ? NaN : st.speedKmh;
     }
-    return { metrics: proc.metrics(), series, notchHz: settings.notchHz };
+    return { metrics: proc.metrics(), series, notchHz: settings.notchHz, gyroAxesHint: settings.gyroAxesHint || null };
   }
 
   function estimateFs(times) {
@@ -762,8 +783,8 @@
 
   return {
     G, STRIDE, GATE, CORNERS, FORWARD_PRESETS, RIDE_LO, RIDE_HI,
-    SPEED_BANDS, GPS_STALE_MS, GPS_STRIDE, MAX_BODY_DEG, STILL_KMH, PROJ_HZ, MIN_R2,
-    MOUNT_BAND, MOUNT_MIN_SEGS, MOUNT_MIN_PROM, NOTCH_WIDTH, MountMeter, scanNotch,
+    SPEED_BANDS, GPS_STALE_MS, GPS_STRIDE, MAX_BODY_DEG, STILL_KMH, ROLL_MAX_KMH, PROJ_HZ, MIN_R2, MOUNT_MIN_RATIO,
+    MOUNT_BAND, MOUNT_MIN_SEGS, MOUNT_MIN_PROM, NOTCH_WIDTH, MountMeter, prescan,
     buildFrame, toCar, gyroDevice, cornerOffsets,
     Biquad, Processor, ForwardDetector, SpeedTrack,
     hardness, vsBaseline, compareRide, speedBand,

@@ -114,8 +114,11 @@
   // GPS：時速 m/s、收到的時間（performance.now）、精度、狀態文字
   const gps = { watchId: null, speed: null, t: 0, acc: null, state: '' };
 
+  // 這支手機上次判斷出的陀螺儀軸序：下次開 App 一開始就用對的，不用每次重新判斷
+  let gyroAxesHint = loadJSON('sgm.gyroAxesHint', null);
+
   function buildProcessor() {
-    proc = calib ? new A.Processor(calib, settings, calib.fs) : null;
+    proc = calib ? new A.Processor(calib, { ...settings, gyroAxesHint }, calib.fs) : null;
   }
   buildProcessor();
 
@@ -235,6 +238,10 @@
     }
     if (!proc) return;
     liveState = proc.step(t, g.x, g.y, g.z, ra, rb, rg, speedNow());
+    if (proc.axesAuto && liveState.axes.decided && liveState.axes.mapping !== gyroAxesHint) {
+      gyroAxesHint = liveState.axes.mapping;
+      saveJSON('sgm.gyroAxesHint', gyroAxesHint);
+    }
     if (recording) {
       const r = recording;
       if (r.t0 == null) {
@@ -698,11 +705,13 @@
     card.classList.remove('hidden');
     const lv = mt.ratio != null ? MOUNT_LEVELS.find((x) => mt.ratio < x.max) : null;
     const res = mt.detected
-      ? `共振 <b>${mt.peakHz.toFixed(1)} Hz</b>（比周圍強 ${Math.round(mt.prominence)} 倍）`
+      ? `共振 <b>${mt.peakHz.toFixed(1)} Hz</b>（比周圍強${mt.prominence > 100 ? '超過 100' : ' ' + Math.round(mt.prominence)} 倍）`
       : mt.segs >= A.MOUNT_MIN_SEGS ? '沒有明顯共振' : `偵測中（需要約 15 秒行駛，已 ${mt.seconds.toFixed(0)} 秒）`;
     const notch = mt.notchHz != null
       ? `路感比已避開 ${(mt.notchHz - A.NOTCH_WIDTH / 2).toFixed(1)}–${(mt.notchHz + A.NOTCH_WIDTH / 2).toFixed(1)} Hz`
-      : settings.avoidResonance ? '路感比：偵測到共振後會自動避開' : '路感比：避開共振已關閉';
+      : !settings.avoidResonance ? '路感比：避開共振已關閉'
+        : mt.segs >= A.MOUNT_MIN_SEGS && !mt.detected ? '路感比不需避開'
+          : '路感比：偵測到共振後會自動避開';
     $('#mountText').innerHTML =
       `<div class="mount-row"><span>晃動比</span><b class="big">${mt.ratio != null ? mt.ratio.toFixed(1) : '—'}</b>` +
       (lv ? `<span class="tag" style="background:${lv.color}">${lv.text}</span>` : '') + '</div>' +
@@ -814,7 +823,7 @@
     const res = A.analyzeRecording(samples, data.calib, settings, meta.fs, track);
     // 回放用整段掃出的共振頻率，從頭就避開
     pb = {
-      meta, calib: data.calib, samples, track, series: res.series, notchHz: res.notchHz,
+      meta, calib: data.calib, samples, track, series: res.series, notchHz: res.notchHz, axesHint: res.gyroAxesHint,
       n: samples.length / STRIDE,
       duration: samples[samples.length - STRIDE],
       t: 0, idx: 0, proc: null, state: null, playing: false, speed: Number($('#playSpeed').value),
@@ -833,7 +842,8 @@
     seek(meta.demo ? pb.duration : 0, true);
   }
   function resetPbProc() {
-    pb.proc = new A.Processor(pb.calib, { ...settings, notchHz: pb.notchHz }, pb.meta.fs);
+    // 用預掃描的結果：共振頻率與軸序從第一筆資料就套用
+    pb.proc = new A.Processor(pb.calib, { ...settings, notchHz: pb.notchHz, gyroAxesHint: pb.axesHint }, pb.meta.fs);
     pb.speeds = new A.SpeedTrack(pb.track);
     pb.idx = 0;
     pb.state = null;
@@ -1169,6 +1179,7 @@
       const res = A.analyzeRecording(pb.samples, pb.calib, settings, pb.meta.fs, pb.track);
       pb.series = res.series;
       pb.notchHz = res.notchHz;
+      pb.axesHint = res.gyroAxesHint;
       seek(pb.t, true);
     }
   }
